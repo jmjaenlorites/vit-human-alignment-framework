@@ -12,11 +12,16 @@ from .base import BaseMetricCalculator, BaseSaliencyMetric
 
 
 class AUC_Judd(BaseSaliencyMetric):
+    """AUC ROC entre celdas fijadas y no fijadas del mapa predicho.
+
+    Se calcula con rangos promediados (Mann-Whitney), de modo que los empates
+    cuentan 0.5: un mapa constante da exactamente 0.5 en cualquier imagen.
+    """
+
     name: str = "saliency_auc_judd"
 
     def __init__(self, backend: BackendEnum):
         super().__init__(backend)
-        self._EPS: float = 1e-8
 
     def _calculate_torch(
         self,
@@ -24,28 +29,26 @@ class AUC_Judd(BaseSaliencyMetric):
         ground_truth_saliency_map: torch.Tensor,
         ground_truth_fixation_map: torch.Tensor,
     ) -> torch.Tensor:
-        scores = pred_map.flatten().to(torch.float)
-        fixations = (ground_truth_fixation_map.flatten() > 0).to(
-            device=pred_map.device,
-            dtype=torch.float,
-        )
-        num_fixations = fixations.sum()
+        scores = pred_map.flatten().to(torch.float64)
+        fixations = (ground_truth_fixation_map.flatten() > 0).to(device=pred_map.device)
+        num_fixations = fixations.sum().to(torch.float64)
         num_non_fix = fixations.numel() - num_fixations
         if num_fixations <= 0 or num_non_fix <= 0:
             return torch.tensor(float("nan"), device=pred_map.device, dtype=torch.float)
 
-        sorted_scores, sorted_indices = torch.sort(scores, descending=True)
-        sorted_fix = fixations[sorted_indices]
-        tp = torch.cumsum(sorted_fix, dim=0)
-        fp = torch.cumsum(1.0 - sorted_fix, dim=0)
-        tp = tp / (num_fixations + self._EPS)
-        fp = fp / (num_non_fix + self._EPS)
-
-        zeros = torch.zeros(1, device=pred_map.device, dtype=torch.float)
-        ones = torch.ones(1, device=pred_map.device, dtype=torch.float)
-        tp = torch.cat([zeros, tp, ones])
-        fp = torch.cat([zeros, fp, ones])
-        return torch.trapz(tp, fp)
+        order = torch.argsort(scores)
+        _, inverse, counts = torch.unique_consecutive(
+            scores[order], return_inverse=True, return_counts=True
+        )
+        ends = torch.cumsum(counts, dim=0).to(torch.float64)
+        average_ranks = (ends - counts.to(torch.float64) + 1 + ends) / 2
+        ranks = torch.empty_like(scores)
+        ranks[order] = average_ranks[inverse]
+        rank_sum = ranks[fixations].sum()
+        auc = (rank_sum - num_fixations * (num_fixations + 1) / 2) / (
+            num_fixations * num_non_fix
+        )
+        return auc.to(torch.float)
 
     def _calculate_jax(
         self,
@@ -54,21 +57,23 @@ class AUC_Judd(BaseSaliencyMetric):
         ground_truth_fixation_map: jnp.ndarray,
     ) -> jnp.ndarray:
         scores = jnp.asarray(pred_map).reshape(-1).astype(jnp.float32)
-        fixations = (jnp.asarray(ground_truth_fixation_map).reshape(-1) > 0).astype(
-            jnp.float32
-        )
-        num_fixations = fixations.sum()
-        num_non_fix = fixations.size - num_fixations
-        if float(num_fixations) <= 0 or float(num_non_fix) <= 0:
+        fixations = jnp.asarray(ground_truth_fixation_map).reshape(-1) > 0
+        num_fixations = float(fixations.sum())
+        num_non_fix = float(fixations.size) - num_fixations
+        if num_fixations <= 0 or num_non_fix <= 0:
             return jnp.array(float("nan"))
 
-        sorted_indices = jnp.argsort(-scores)
-        sorted_fix = fixations[sorted_indices]
-        tp = jnp.cumsum(sorted_fix) / (num_fixations + self._EPS)
-        fp = jnp.cumsum(1.0 - sorted_fix) / (num_non_fix + self._EPS)
-        tp = jnp.concatenate([jnp.zeros(1), tp, jnp.ones(1)])
-        fp = jnp.concatenate([jnp.zeros(1), fp, jnp.ones(1)])
-        return jnp.trapezoid(tp, fp)
+        order = jnp.argsort(scores)
+        _, inverse, counts = jnp.unique(
+            scores[order], return_inverse=True, return_counts=True
+        )
+        ends = jnp.cumsum(counts).astype(jnp.float32)
+        average_ranks = (ends - counts + 1 + ends) / 2
+        ranks = jnp.empty_like(scores).at[order].set(average_ranks[inverse.reshape(-1)])
+        rank_sum = ranks[fixations].sum()
+        return (rank_sum - num_fixations * (num_fixations + 1) / 2) / (
+            num_fixations * num_non_fix
+        )
 
 
 class PearsonCorrelationCoefficient(BaseSaliencyMetric):

@@ -261,3 +261,55 @@ def test_cli_writes_summary_csvs(tmp_path, capsys) -> None:
     layer_summary = pd.read_csv(expected_paths[0])
     assert len(layer_summary) == 2
     assert set(layer_summary["n_bootstraps"]) == {50}
+
+
+def test_best_layer_interval_of_identical_layers_equals_single_layer_interval() -> None:
+    values = [0.2, 0.9, 0.4, 0.7, 0.1, 0.6, 0.3, 0.8]
+    sidecar = pd.DataFrame(
+        [
+            _row(
+                metric_name="saliency_auc_judd",
+                layer_index=layer_index,
+                unit_index=unit_index,
+                unit_value=value,
+            )
+            for layer_index in range(4)
+            for unit_index, value in enumerate(values)
+        ]
+    )
+
+    summaries = summarize_unit_results(
+        sidecar, BootstrapConfig(n_bootstraps=300, seed=11)
+    )
+
+    layer = summaries.layer_summary.iloc[0]
+    best = summaries.best_layer_summary.iloc[0]
+    assert best["ci_lower"] == pytest.approx(layer["ci_lower"])
+    assert best["ci_upper"] == pytest.approx(layer["ci_upper"])
+    assert best["ci_lower"] <= best["best_score"] <= best["ci_upper"]
+
+
+def test_null_uses_the_same_permutation_for_every_layer() -> None:
+    rows = []
+    for layer_index in range(3):
+        for unit_index, mos in enumerate([1, 3, 2, 5, 4, 7, 6, 8]):
+            rows.append(
+                _row(
+                    metric_name="tid_spearman_mos",
+                    layer_index=layer_index,
+                    unit_index=unit_index,
+                    unit_value=mos,
+                    human_value=mos,
+                    experiment_id="tid",
+                )
+            )
+
+    summaries = summarize_unit_results(
+        pd.DataFrame(rows), BootstrapConfig(n_bootstraps=200, seed=5, include_null=True)
+    )
+
+    null_layers = summaries.null_layer_summary
+    assert null_layers["aggregate"].nunique() == 1
+    assert null_layers["ci_lower"].nunique() == 1
+    null_best = summaries.null_best_layer_summary.iloc[0]
+    assert null_best["ci_lower"] == pytest.approx(null_layers["ci_lower"].iloc[0])

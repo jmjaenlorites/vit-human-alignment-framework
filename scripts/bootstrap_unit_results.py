@@ -147,6 +147,20 @@ class LayerBootstrap:
     chance: float | None = None
 
 
+@dataclass(frozen=True)
+class ResamplingPlan:
+    """Bootstrap draws and permutations shared by every layer of one run.
+
+    Sharing them makes the best-layer maximum in each replicate a selection over
+    the same resampled units, instead of over independent per-layer noise.
+    """
+
+    units: np.ndarray
+    sample_positions: np.ndarray
+    null_orders: np.ndarray
+    point_permutation: np.ndarray
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
@@ -251,6 +265,7 @@ def summarize_unit_results(
         mode = _metric_mode(metric_name)
         observed_layers: list[LayerBootstrap] = []
         null_layers: list[LayerBootstrap] = []
+        plan = _resampling_plan(run_frame, run_key, config)
 
         for layer_index, layer_frame in _iter_layer_groups(run_frame):
             observed = _summarize_layer(
@@ -258,7 +273,7 @@ def summarize_unit_results(
                 layer_index=layer_index,
                 mode=mode,
                 config=config,
-                purpose="observed",
+                plan=plan,
             )
             observed_layers.append(observed)
             layer_records.append(
@@ -272,6 +287,7 @@ def summarize_unit_results(
                     metric_name=metric_name,
                     mode=mode,
                     config=config,
+                    plan=plan,
                 )
                 null_layers.append(null_layer)
                 null_layer_records.append(
@@ -391,54 +407,63 @@ def _supports_null(metric_name: str) -> bool:
     return metric_name == TID_METRIC or metric_name in ACCURACY_METRICS
 
 
+def _resampling_plan(
+    run_frame: pd.DataFrame,
+    run_key: tuple[Any, ...],
+    config: BootstrapConfig,
+) -> ResamplingPlan:
+    units = np.array(sorted(run_frame["unit_index"].unique(), key=_layer_sort_key))
+    n_units = len(units)
+    rng = _rng_for(config.seed, "resampling", *run_key)
+    sample_positions = rng.integers(0, n_units, size=(config.n_bootstraps, n_units))
+    null_orders = np.argsort(rng.random((config.n_bootstraps, n_units)), axis=1)
+    point_permutation = rng.permutation(n_units)
+    return ResamplingPlan(
+        units=units,
+        sample_positions=sample_positions,
+        null_orders=null_orders,
+        point_permutation=point_permutation,
+    )
+
+
+def _aligned(layer_frame: pd.DataFrame, plan: ResamplingPlan, column: str) -> pd.Series:
+    """Return ``column`` ordered by the run's units (missing units become NA)."""
+    indexed = layer_frame.set_index("unit_index")[column]
+    return indexed.reindex(plan.units)
+
+
 def _summarize_layer(
     layer_frame: pd.DataFrame,
     layer_index: Any,
     mode: str,
     config: BootstrapConfig,
-    purpose: str,
+    plan: ResamplingPlan,
 ) -> LayerBootstrap:
-    rng = _rng_for(config.seed, purpose, *_group_identity(layer_frame), layer_index)
     if mode in {"accuracy", "saliency"}:
-        values, value_column = _mean_values(layer_frame, mode)
-        aggregate = _nanmean(values)
-        bootstrap_values = _bootstrap_mean(values, rng, config.n_bootstraps)
+        values, value_column = _mean_values(layer_frame, mode, plan)
+        finite = np.isfinite(values)
+        sampled = values[plan.sample_positions]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            bootstrap_values = np.nanmean(sampled, axis=1)
         return LayerBootstrap(
             layer_index=layer_index,
             layer_numeric=_to_float(layer_index),
-            aggregate=aggregate,
+            aggregate=_nanmean(values[finite]),
             values=bootstrap_values,
-            n_units=len(values),
+            n_units=int(finite.sum()),
             value_column=value_column,
         )
 
-    unit_values, human_values = _paired_numeric_values(layer_frame)
-    if mode == "tid_spearman":
-        aggregate = _spearman(unit_values, human_values)
-        bootstrap_values = _bootstrap_correlation(
-            unit_values,
-            human_values,
-            rng,
-            config.n_bootstraps,
-            method="spearman",
-            permute_human=False,
-        )
-    else:
-        aggregate = _pearson(unit_values, human_values)
-        bootstrap_values = _bootstrap_correlation(
-            unit_values,
-            human_values,
-            rng,
-            config.n_bootstraps,
-            method="pearson",
-            permute_human=False,
-        )
+    unit_values, human_values = _paired_numeric_values(layer_frame, plan)
+    method = "spearman" if mode == "tid_spearman" else "pearson"
+    finite = np.isfinite(unit_values) & np.isfinite(human_values)
     return LayerBootstrap(
         layer_index=layer_index,
         layer_numeric=_to_float(layer_index),
-        aggregate=aggregate,
-        values=bootstrap_values,
-        n_units=len(unit_values),
+        aggregate=_correlation(unit_values, human_values, method),
+        values=_bootstrap_correlation(unit_values, human_values, plan, method=method),
+        n_units=int(finite.sum()),
         value_column="unit_value,human_value",
     )
 
@@ -449,65 +474,51 @@ def _summarize_null_layer(
     metric_name: str,
     mode: str,
     config: BootstrapConfig,
+    plan: ResamplingPlan,
 ) -> LayerBootstrap:
-    rng = _rng_for(config.seed, "null", *_group_identity(layer_frame), layer_index)
     if mode == "tid_spearman":
-        unit_values, human_values = _paired_numeric_values(layer_frame)
-        permuted_human = rng.permutation(human_values)
-        aggregate = _spearman(unit_values, permuted_human)
-        bootstrap_values = _bootstrap_correlation(
-            unit_values,
-            human_values,
-            rng,
-            config.n_bootstraps,
-            method="spearman",
-            permute_human=True,
-        )
+        unit_values, human_values = _paired_numeric_values(layer_frame, plan)
+        finite = np.isfinite(unit_values) & np.isfinite(human_values)
         return LayerBootstrap(
             layer_index=layer_index,
             layer_numeric=_to_float(layer_index),
-            aggregate=aggregate,
-            values=bootstrap_values,
-            n_units=len(unit_values),
+            aggregate=_correlation(
+                unit_values, human_values[plan.point_permutation], "spearman"
+            ),
+            values=_bootstrap_correlation(
+                unit_values, human_values, plan, method="spearman", permute_human=True
+            ),
+            n_units=int(finite.sum()),
             value_column="unit_value,permuted_human_value",
             null_method="human_value_permutation",
             chance=None,
         )
 
-    prediction, labels, label_column = _prediction_and_label_values(layer_frame)
-    if len(prediction) > 0:
-        aggregate = _permuted_accuracy(prediction, labels, rng)
-        bootstrap_values = _bootstrap_label_permutation_accuracy(
-            prediction,
-            labels,
-            rng,
-            config.n_bootstraps,
-        )
+    prediction, labels, label_column = _prediction_and_label_values(layer_frame, plan)
+    valid = pd.notna(prediction) & pd.notna(labels)
+    if valid.any():
         return LayerBootstrap(
             layer_index=layer_index,
             layer_numeric=_to_float(layer_index),
-            aggregate=aggregate,
-            values=bootstrap_values,
-            n_units=len(prediction),
+            aggregate=_matching_rate(prediction, labels[plan.point_permutation]),
+            values=_bootstrap_label_permutation_accuracy(prediction, labels, plan),
+            n_units=int(valid.sum()),
             value_column=f"prediction,{label_column}",
             null_method="label_permutation",
             chance=CHANCE_BY_ACCURACY_METRIC.get(metric_name),
         )
 
-    observed_values, _value_column = _mean_values(layer_frame, mode)
+    observed_values, _value_column = _mean_values(layer_frame, mode, plan)
+    n_observed = int(np.isfinite(observed_values).sum())
     chance = CHANCE_BY_ACCURACY_METRIC[metric_name]
-    bootstrap_values = _bootstrap_chance(
-        chance,
-        len(observed_values),
-        rng,
-        config.n_bootstraps,
-    )
+    # Same generator for every layer of the run, so the chance draws are shared too.
+    rng = _rng_for(config.seed, "chance", *_group_identity(layer_frame))
     return LayerBootstrap(
         layer_index=layer_index,
         layer_numeric=_to_float(layer_index),
         aggregate=chance,
-        values=bootstrap_values,
-        n_units=len(observed_values),
+        values=_bootstrap_chance(chance, n_observed, rng, config.n_bootstraps),
+        n_units=n_observed,
         value_column="known_chance",
         null_method="chance",
         chance=chance,
@@ -519,14 +530,18 @@ def _group_identity(layer_frame: pd.DataFrame) -> tuple[Any, ...]:
     return tuple(first[column] for column in RUN_COLUMNS)
 
 
-def _mean_values(layer_frame: pd.DataFrame, mode: str) -> tuple[np.ndarray, str]:
+def _mean_values(
+    layer_frame: pd.DataFrame,
+    mode: str,
+    plan: ResamplingPlan,
+) -> tuple[np.ndarray, str]:
     if mode == "accuracy":
-        is_correct = _coerce_bool_numeric(layer_frame["is_correct"])
+        is_correct = _coerce_bool_numeric(_aligned(layer_frame, plan, "is_correct"))
         if is_correct.notna().any():
-            return is_correct.dropna().to_numpy(dtype=float), "is_correct"
+            return is_correct.to_numpy(dtype=float), "is_correct"
 
-    values = pd.to_numeric(layer_frame["unit_value"], errors="coerce")
-    return values.dropna().to_numpy(dtype=float), "unit_value"
+    values = pd.to_numeric(_aligned(layer_frame, plan, "unit_value"), errors="coerce")
+    return values.to_numpy(dtype=float), "unit_value"
 
 
 def _coerce_bool_numeric(series: pd.Series) -> pd.Series:
@@ -547,32 +562,32 @@ def _coerce_bool_numeric(series: pd.Series) -> pd.Series:
     return numeric.where(numeric.notna(), mapped.astype("float64"))
 
 
-def _paired_numeric_values(layer_frame: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
-    unit_values = pd.to_numeric(layer_frame["unit_value"], errors="coerce")
-    human_values = pd.to_numeric(layer_frame["human_value"], errors="coerce")
-    mask = unit_values.notna() & human_values.notna()
-    return (
-        unit_values[mask].to_numpy(dtype=float),
-        human_values[mask].to_numpy(dtype=float),
-    )
+def _paired_numeric_values(
+    layer_frame: pd.DataFrame,
+    plan: ResamplingPlan,
+) -> tuple[np.ndarray, np.ndarray]:
+    unit_values = pd.to_numeric(_aligned(layer_frame, plan, "unit_value"), errors="coerce")
+    human_values = pd.to_numeric(_aligned(layer_frame, plan, "human_value"), errors="coerce")
+    return unit_values.to_numpy(dtype=float), human_values.to_numpy(dtype=float)
 
 
 def _prediction_and_label_values(
     layer_frame: pd.DataFrame,
+    plan: ResamplingPlan,
 ) -> tuple[np.ndarray, np.ndarray, str]:
-    prediction = _clean_label_series(layer_frame["prediction"])
+    prediction = _clean_label_series(_aligned(layer_frame, plan, "prediction"))
     for label_column in LABEL_COLUMNS:
         if label_column not in layer_frame.columns:
             continue
-        labels = _clean_label_series(layer_frame[label_column])
-        mask = prediction.notna() & labels.notna()
-        if mask.any():
+        labels = _clean_label_series(_aligned(layer_frame, plan, label_column))
+        if (prediction.notna() & labels.notna()).any():
             return (
-                prediction[mask].to_numpy(dtype=str),
-                labels[mask].to_numpy(dtype=str),
+                prediction.to_numpy(dtype=object),
+                labels.to_numpy(dtype=object),
                 label_column,
             )
-    return np.array([]), np.array([]), ""
+    empty = np.full(len(plan.units), pd.NA, dtype=object)
+    return empty, empty, ""
 
 
 def _clean_label_series(series: pd.Series) -> pd.Series:
@@ -594,64 +609,34 @@ def _normalize_label_value(value: Any) -> Any:
     return str(numeric)
 
 
-def _bootstrap_mean(
-    values: np.ndarray,
-    rng: np.random.Generator,
-    n_bootstraps: int,
-) -> np.ndarray:
-    if len(values) == 0:
-        return _nan_array(n_bootstraps)
-
-    bootstraps = np.empty(n_bootstraps, dtype=float)
-    for idx in range(n_bootstraps):
-        sample_idx = rng.integers(0, len(values), size=len(values))
-        bootstraps[idx] = float(np.mean(values[sample_idx]))
-    return bootstraps
-
-
 def _bootstrap_correlation(
     unit_values: np.ndarray,
     human_values: np.ndarray,
-    rng: np.random.Generator,
-    n_bootstraps: int,
+    plan: ResamplingPlan,
     *,
     method: str,
-    permute_human: bool,
+    permute_human: bool = False,
 ) -> np.ndarray:
-    if len(unit_values) == 0:
-        return _nan_array(n_bootstraps)
-
+    n_bootstraps = len(plan.sample_positions)
     bootstraps = np.empty(n_bootstraps, dtype=float)
-    for idx in range(n_bootstraps):
-        sample_idx = rng.integers(0, len(unit_values), size=len(unit_values))
-        sample_unit_values = unit_values[sample_idx]
+    for idx, sample_idx in enumerate(plan.sample_positions):
         sample_human_values = human_values[sample_idx]
         if permute_human:
-            sample_human_values = rng.permutation(sample_human_values)
-        if method == "spearman":
-            bootstraps[idx] = _spearman(sample_unit_values, sample_human_values)
-        elif method == "pearson":
-            bootstraps[idx] = _pearson(sample_unit_values, sample_human_values)
-        else:
-            raise ValueError(f"Unsupported correlation method: {method}")
+            sample_human_values = sample_human_values[plan.null_orders[idx]]
+        bootstraps[idx] = _correlation(unit_values[sample_idx], sample_human_values, method)
     return bootstraps
 
 
 def _bootstrap_label_permutation_accuracy(
     prediction: np.ndarray,
     labels: np.ndarray,
-    rng: np.random.Generator,
-    n_bootstraps: int,
+    plan: ResamplingPlan,
 ) -> np.ndarray:
-    if len(prediction) == 0:
-        return _nan_array(n_bootstraps)
-
+    n_bootstraps = len(plan.sample_positions)
     bootstraps = np.empty(n_bootstraps, dtype=float)
-    for idx in range(n_bootstraps):
-        sample_idx = rng.integers(0, len(prediction), size=len(prediction))
-        sample_prediction = prediction[sample_idx]
-        sample_labels = rng.permutation(labels[sample_idx])
-        bootstraps[idx] = float(np.mean(sample_prediction == sample_labels))
+    for idx, sample_idx in enumerate(plan.sample_positions):
+        permuted_labels = labels[sample_idx][plan.null_orders[idx]]
+        bootstraps[idx] = _matching_rate(prediction[sample_idx], permuted_labels)
     return bootstraps
 
 
@@ -666,14 +651,20 @@ def _bootstrap_chance(
     return rng.binomial(n_units, chance, size=n_bootstraps).astype(float) / n_units
 
 
-def _permuted_accuracy(
-    prediction: np.ndarray,
-    labels: np.ndarray,
-    rng: np.random.Generator,
-) -> float:
-    if len(prediction) == 0:
+def _matching_rate(prediction: np.ndarray, labels: np.ndarray) -> float:
+    valid = pd.notna(prediction) & pd.notna(labels)
+    if not valid.any():
         return float("nan")
-    return float(np.mean(prediction == rng.permutation(labels)))
+    return float(np.mean(prediction[valid] == labels[valid]))
+
+
+def _correlation(unit_values: np.ndarray, human_values: np.ndarray, method: str) -> float:
+    finite = np.isfinite(unit_values) & np.isfinite(human_values)
+    if method == "spearman":
+        return _spearman(unit_values[finite], human_values[finite])
+    if method == "pearson":
+        return _pearson(unit_values[finite], human_values[finite])
+    raise ValueError(f"Unsupported correlation method: {method}")
 
 
 def _spearman(unit_values: np.ndarray, human_values: np.ndarray) -> float:
@@ -786,6 +777,11 @@ def _best_layer_record(
     layer_counts = Counter(
         _json_key(value) for value in best_layers if value is not None
     )
+
+    if include_null:
+        # A single permutation is a noisy reference; report the centre of the
+        # permutation distribution of the best-layer maximum instead.
+        best_score = _finite_percentile(best_scores, 50)
 
     record = {
         **run_values,

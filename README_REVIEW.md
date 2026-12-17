@@ -168,7 +168,10 @@ uv run python scripts/bootstrap_unit_results.py unit-results-framework-baselines
 uv run python scripts/bootstrap_unit_results.py unit-results-framework-case-study-v2/*.csv --output-dir outputs/bootstrap-framework-case-study --include-null
 uv run python scripts/bootstrap_unit_results.py unit-results-framework-rollout-sensitivity/*.csv --output-dir outputs/bootstrap-framework-rollout-sensitivity --include-null
 uv run python scripts/bootstrap_unit_results.py unit-results-framework-pooling-ablation/*.csv --output-dir outputs/bootstrap-framework-pooling-ablation --include-null
+uv run python scripts/bootstrap_unit_results.py unit-results-framework-saliency-baselines/*.csv --output-dir outputs/bootstrap-framework-saliency-baselines
 uv run python scripts/framework_paper_outputs.py --case-results results-framework-case-study-v2.csv --case-bootstrap-dir outputs/bootstrap-framework-case-study --baseline-results results-framework-baselines-seed0-v3.csv --baseline-bootstrap-dir outputs/bootstrap-framework-baselines --saliency-baseline-results results-framework-saliency-baselines.csv --saliency-baseline-bootstrap-dir outputs/bootstrap-framework-saliency-baselines --rollout-results results-framework-rollout-sensitivity.csv --rollout-bootstrap-dir outputs/bootstrap-framework-rollout-sensitivity --pooling-results results-framework-pooling-ablation.csv --pooling-bootstrap-dir outputs/bootstrap-framework-pooling-ablation --case-unit-dir unit-results-framework-case-study-v2 --output-dir outputs/framework_paper
+uv run python scripts/framework_paper_appendix_tables.py
+uv run python scripts/framework_layer_selection_checks.py
 uv run python scripts/package_review_artifact.py
 ```
 
