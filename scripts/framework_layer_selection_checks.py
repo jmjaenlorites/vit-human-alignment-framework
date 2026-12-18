@@ -4,16 +4,22 @@
 1. Split-half layer selection: the best layer is chosen on a random half of the units
    and scored, together with the final layer, on the other half (TID2013 splits keep
    the 120 distortions of each reference image together).
-2. TID2013 final-layer scores and contrasts with a bootstrap that resamples the 25
-   reference images instead of individual distorted-reference pairs.
+   The mean ranks of Table 5 are also recomputed with the block selected on the
+   calibration half and scored on the held-out half, using the same split for all models.
+2. TID2013 best- and final-layer scores and contrasts with a bootstrap that resamples the
+   25 reference images instead of individual distorted-reference pairs (best block
+   re-selected in each replicate).
 3. Bootstrap uncertainty of the mean ranks of Table 5 (best block re-selected in each
    replicate, final block), with and without the three LEVELS splits.
 4. Optional: NIGHTS accuracy on the official test split, given the dataset metadata
    (``data.csv`` with a ``split`` column, in the same row order as the evaluation).
+5. Optional: TID2013 reference groups read from a metadata table (``Reference``/``MOS``
+   or ``ref_name``/``mos`` columns, in evaluation order) instead of the row-order rule;
+   the MOS column must match the sidecars.
 
 Usage: uv run python scripts/framework_layer_selection_checks.py \\
     [--unit-dir unit-results-framework-case-study-v2] [--output-dir outputs/framework_paper/tables]
-    [--nights-metadata /path/to/nights/data.csv]
+    [--nights-metadata /path/to/nights/data.csv] [--tid-metadata /path/to/tid/image_pairs_mos.csv]
 """
 
 from __future__ import annotations
@@ -52,6 +58,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--output-dir", type=Path, default=Path("outputs/framework_paper/tables"))
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--nights-metadata", type=Path)
+    parser.add_argument("--tid-metadata", type=Path)
     return parser.parse_args()
 
 
@@ -70,6 +77,21 @@ def spearman(x: np.ndarray, y: np.ndarray) -> float:
     return float(np.corrcoef(rankdata(x), rankdata(y))[0, 1])
 
 
+def tid_reference_groups(n_units: int, human: np.ndarray, metadata_path: Path | None) -> np.ndarray:
+    """Reference image of each TID2013 pair, from metadata or from the row-order rule."""
+    if metadata_path is None:
+        return np.arange(n_units) // TID_PAIRS_PER_REFERENCE
+    metadata = pd.read_csv(metadata_path)
+    reference = metadata["Reference" if "Reference" in metadata else "ref_name"].str.lower()
+    mos = metadata["MOS" if "MOS" in metadata else "mos"].to_numpy(dtype=float)
+    if len(mos) != n_units or not np.allclose(mos, human.astype(float)):
+        raise ValueError(f"{metadata_path}: TID2013 metadata order does not match the sidecars")
+    groups = pd.factorize(reference)[0]
+    rule = np.arange(n_units) // TID_PAIRS_PER_REFERENCE
+    print(f"TID2013 reference groups from metadata; equal to row-order rule: {np.array_equal(groups, rule)}")
+    return groups
+
+
 def layer_scores(test: str, values: np.ndarray, human: np.ndarray, idx: np.ndarray) -> np.ndarray:
     if test == TID_EXPERIMENT:
         mos = human.astype(float)
@@ -77,21 +99,24 @@ def layer_scores(test: str, values: np.ndarray, human: np.ndarray, idx: np.ndarr
     return np.nanmean(values[idx], axis=0)
 
 
-def heldout_selection(unit_dir: Path, rng: np.random.Generator) -> pd.DataFrame:
+def calibration_half(test: str, n_units: int, references: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    if test == TID_EXPERIMENT:
+        n_references = references.max() + 1
+        return np.isin(references, rng.permutation(n_references)[: n_references // 2])
+    calibration = np.zeros(n_units, dtype=bool)
+    calibration[rng.permutation(n_units)[: n_units // 2]] = True
+    return calibration
+
+
+def heldout_selection(unit_dir: Path, rng: np.random.Generator, references: np.ndarray) -> pd.DataFrame:
     records = []
     for test in TESTS:
         for path in sorted(unit_dir.glob(f"*__{test}__*.csv")):
             model, values, human = load_run(path)
             n_units, final = values.shape[0], values.shape[1] - 1
-            references = np.arange(n_units) // TID_PAIRS_PER_REFERENCE
             gains, chosen = [], []
             for _ in range(N_SPLITS):
-                if test == TID_EXPERIMENT:
-                    n_references = references.max() + 1
-                    calibration = np.isin(references, rng.permutation(n_references)[: n_references // 2])
-                else:
-                    calibration = np.zeros(n_units, dtype=bool)
-                    calibration[rng.permutation(n_units)[: n_units // 2]] = True
+                calibration = calibration_half(test, n_units, references, rng)
                 selected = int(np.nanargmax(layer_scores(test, values, human, np.where(calibration)[0])))
                 heldout = layer_scores(test, values, human, np.where(~calibration)[0])
                 gains.append(heldout[selected] - heldout[final])
@@ -115,41 +140,83 @@ def heldout_selection(unit_dir: Path, rng: np.random.Generator) -> pd.DataFrame:
     return pd.DataFrame(records)
 
 
-def tid_reference_bootstrap(unit_dir: Path, rng: np.random.Generator) -> pd.DataFrame:
+def heldout_mean_ranks(unit_dir: Path, rng: np.random.Generator, references: np.ndarray) -> pd.DataFrame:
+    """Mean ranks with the block chosen on one half and scored on the other (shared split)."""
+    runs = {
+        test: [load_run(path) for path in sorted(unit_dir.glob(f"*__{test}__*.csv"))]
+        for test in TESTS
+    }
+    models = [model for model, _, _ in runs[TESTS[0]]]
+    full_best = np.array(
+        [[np.nanmax(layer_scores(test, v, h, np.arange(v.shape[0]))) for _, v, h in runs[test]]
+         for test in TESTS]
+    )
+    full_ranks = np.apply_along_axis(lambda s: rankdata(-s), 1, full_best).mean(axis=0)
+    ranks = np.empty((N_SPLITS, len(models)))
+    for split in range(N_SPLITS):
+        heldout = np.empty((len(TESTS), len(models)))
+        for t_idx, test in enumerate(TESTS):
+            n_units = runs[test][0][1].shape[0]
+            calibration = calibration_half(test, n_units, references, rng)
+            for m_idx, (_model, values, human) in enumerate(runs[test]):
+                selected = int(np.nanargmax(layer_scores(test, values, human, np.where(calibration)[0])))
+                heldout[t_idx, m_idx] = layer_scores(test, values, human, np.where(~calibration)[0])[selected]
+        ranks[split] = np.apply_along_axis(lambda s: rankdata(-s), 1, heldout).mean(axis=0)
+    leaders = ranks.argmin(axis=1)
+    return pd.DataFrame(
+        {
+            "model_name": models,
+            "full_data_mean_rank": full_ranks,
+            "heldout_mean_rank_median": np.median(ranks, axis=0),
+            "heldout_mean_rank_p2_5": np.percentile(ranks, 2.5, axis=0),
+            "heldout_mean_rank_p97_5": np.percentile(ranks, 97.5, axis=0),
+            "heldout_leader_fraction": [float(np.mean(leaders == m)) for m in range(len(models))],
+            "n_splits": N_SPLITS,
+        }
+    )
+
+
+def tid_reference_bootstrap(unit_dir: Path, rng: np.random.Generator, references: np.ndarray) -> pd.DataFrame:
     runs = {}
     for path in sorted(unit_dir.glob(f"*__{TID_EXPERIMENT}__*.csv")):
         model, values, human = load_run(path)
-        runs[model] = (values[:, -1], human.astype(float))
-    references = np.arange(len(next(iter(runs.values()))[1])) // TID_PAIRS_PER_REFERENCE
+        runs[model] = (values, human.astype(float))
     members = [np.where(references == ref)[0] for ref in range(references.max() + 1)]
     samples = [
         np.concatenate([members[ref] for ref in rng.integers(0, len(members), len(members))])
         for _ in range(N_BOOTSTRAPS)
     ]
-    scores = {
-        model: np.array([spearman(final[idx], mos[idx]) for idx in samples])
-        for model, (final, mos) in runs.items()
+    # Rows: replicates; columns: blocks. The best block is re-selected in every replicate.
+    layer_boot = {
+        model: np.array([layer_scores(TID_EXPERIMENT, values, mos, idx) for idx in samples])
+        for model, (values, mos) in runs.items()
+    }
+    full = {
+        model: layer_scores(TID_EXPERIMENT, values, mos, np.arange(len(mos)))
+        for model, (values, mos) in runs.items()
     }
     records = []
-    for model, (final, mos) in runs.items():
-        delta = scores[model] - scores[REFERENCE_MODEL]
-        records.append(
-            {
-                "model_name": model,
-                "final_score": spearman(final, mos),
-                "final_ci_lower": float(np.percentile(scores[model], 2.5)),
-                "final_ci_upper": float(np.percentile(scores[model], 97.5)),
-                "delta_vs_reference": spearman(final, mos) - spearman(*runs[REFERENCE_MODEL]),
-                "delta_ci_lower": float(np.percentile(delta, 2.5)),
-                "delta_ci_upper": float(np.percentile(delta, 97.5)),
-                "resampling_unit": "reference image (25)",
-                "n_bootstraps": N_BOOTSTRAPS,
+    for model in runs:
+        record = {"model_name": model}
+        for rule, pick, point in [
+            ("final", lambda b: b[:, -1], lambda f: f[-1]),
+            ("best", lambda b: np.nanmax(b, axis=1), np.nanmax),
+        ]:
+            scores, reference = pick(layer_boot[model]), pick(layer_boot[REFERENCE_MODEL])
+            delta = scores - reference
+            record |= {
+                f"{rule}_score": float(point(full[model])),
+                f"{rule}_ci_lower": float(np.percentile(scores, 2.5)),
+                f"{rule}_ci_upper": float(np.percentile(scores, 97.5)),
+                f"{rule}_delta_vs_reference": float(point(full[model]) - point(full[REFERENCE_MODEL])),
+                f"{rule}_delta_ci_lower": float(np.percentile(delta, 2.5)),
+                f"{rule}_delta_ci_upper": float(np.percentile(delta, 97.5)),
             }
-        )
+        records.append(record | {"resampling_unit": "reference image (25)", "n_bootstraps": N_BOOTSTRAPS})
     return pd.DataFrame(records)
 
 
-def mean_rank_bootstrap(unit_dir: Path, rng: np.random.Generator) -> pd.DataFrame:
+def mean_rank_bootstrap(unit_dir: Path, rng: np.random.Generator, references: np.ndarray) -> pd.DataFrame:
     runs = {
         test: [load_run(path) for path in sorted(unit_dir.glob(f"*__{test}__*.csv"))]
         for test in TESTS
@@ -161,7 +228,6 @@ def mean_rank_bootstrap(unit_dir: Path, rng: np.random.Generator) -> pd.DataFram
         for t_idx, test in enumerate(TESTS):
             n_units = runs[test][0][1].shape[0]
             if test == TID_EXPERIMENT:
-                references = np.arange(n_units) // TID_PAIRS_PER_REFERENCE
                 drawn = rng.integers(0, references.max() + 1, references.max() + 1)
                 idx = np.concatenate([np.where(references == ref)[0] for ref in drawn])
             else:
@@ -222,18 +288,23 @@ def main() -> int:
     args = parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(args.seed)
-    heldout = heldout_selection(args.unit_dir, rng)
+    _, tid_values, tid_human = load_run(next(args.unit_dir.glob(f"*__{TID_EXPERIMENT}__*.csv")))
+    references = tid_reference_groups(tid_values.shape[0], tid_human, args.tid_metadata)
+    heldout = heldout_selection(args.unit_dir, rng, references)
     heldout.to_csv(args.output_dir / "framework_layer_selection_heldout.csv", index=False)
-    tid = tid_reference_bootstrap(args.unit_dir, rng)
+    tid = tid_reference_bootstrap(args.unit_dir, rng, references)
     tid.to_csv(args.output_dir / "framework_tid_reference_bootstrap.csv", index=False)
-    ranks = mean_rank_bootstrap(args.unit_dir, rng)
+    ranks = mean_rank_bootstrap(args.unit_dir, rng, references)
     ranks.to_csv(args.output_dir / "framework_mean_rank_bootstrap.csv", index=False)
     print(ranks.round(3).to_string(index=False))
     if args.nights_metadata is not None:
         nights = nights_test_split(args.unit_dir, args.nights_metadata)
         nights.to_csv(args.output_dir / "framework_nights_test_split.csv", index=False)
         print(nights.round(3).to_string(index=False))
+    heldout_ranks = heldout_mean_ranks(args.unit_dir, rng, references)
+    heldout_ranks.to_csv(args.output_dir / "framework_heldout_mean_ranks.csv", index=False)
     print(heldout.round(3).to_string(index=False))
+    print(heldout_ranks.round(3).to_string(index=False))
     print(tid.round(3).to_string(index=False))
     return 0
 

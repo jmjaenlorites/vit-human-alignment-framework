@@ -14,7 +14,7 @@ class BaseNightsDatasetLoader(BaseDatasetLoader):
 
 
 class NightsDatasetLoader(BaseNightsDatasetLoader):
-    DATASET_PATH = "/media/disk/vista/BBDD_video_image/Image_Quality/nights/"
+    DATASET_PATH = "data/nights/"
 
     def __init__(self, dataset_path: Optional[str] = None):
         self.dataset_path = dataset_path or os.environ.get(

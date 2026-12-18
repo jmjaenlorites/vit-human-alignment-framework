@@ -26,9 +26,11 @@ models.
     [visturing](https://doi.org/10.3389/frai.2025.1665874) test, as twelve
     Pearson/Kendall metrics. Stimuli and ground truth are downloaded automatically
     from Zenodo.
-- **Models**: any ViT in [timm](https://github.com/huggingface/pytorch-image-models)
-  (`timm::<name>`), its untrained version (`timm-random::<name>`), internal aliases
-  (`vit-b16`, …) and Google/AugReg JAX checkpoints.
+- **Models**: standard ViTs in [timm](https://github.com/huggingface/pytorch-image-models)
+  (`timm::<name>`; a single class token, a square patch grid and attention through a
+  `qkv` projection without query/key normalization), their untrained versions
+  (`timm-random::<name>`), internal aliases (`vit-b16`, …) and Google/AugReg JAX
+  checkpoints.
 - **Baselines and uncertainty**: random-weight ViTs, center-Gaussian and uniform
   saliency priors, unit-level sidecars, bootstrap intervals and permutation nulls.
 - **Resumable results**: completed runs are skipped on relaunch; a configuration-hash
@@ -92,11 +94,14 @@ fail early with the list of allowed options. More examples are in `data/`.
 
 MIT1003, TID2013, NIGHTS, LEVELS and THINGS are not redistributed: obtain them from
 their original sources and set `dataset_path` (or `levels_path` and `imagenet_path` for
-LEVELS) in `dataset_defaults`. The visturing data are downloaded automatically.
+LEVELS) in `dataset_defaults`, or the environment variables `SALIENCY_DATASET_PATH`,
+`TID_DATASET_PATH`, `NIGHTS_DATASET_PATH`, `LEVELS_DATASET_PATH`, `IMAGENET_PATH` and
+`THINGS_DATASET_PATH`; otherwise the loaders look under `data/`. The visturing data are
+downloaded automatically.
 
 ## Extending the framework
 
-- **New model**: any timm checkpoint only needs its name in `models`. Other libraries
+- **New model**: a timm ViT with that structure only needs its name in `models`. Other libraries
   need an adapter implementing `forward_features` (one tensor per layer) and, for
   saliency tests, `forward_saliency` (see `src/models/`).
 - **New perceptual test**: add a dataset loader (`src/dataset_loaders/`), a metric

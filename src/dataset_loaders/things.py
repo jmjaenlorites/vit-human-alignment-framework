@@ -21,7 +21,7 @@ class BaseThingsDatasetLoader(BaseDatasetLoader):
 
 
 class ThingsDatasetLoader(BaseThingsDatasetLoader):
-    DATASET_PATH = "/media/disk/vista/BBDD_video_image/Image_Quality/THINGS/"
+    DATASET_PATH = "data/THINGS/"
     CSV_NAME = "Things_correct_triplet_dataset.csv"
 
     def __init__(self, dataset_path: Optional[str] = None):

@@ -17,7 +17,12 @@ script computes on MIT1003:
 ``matched-crop`` variants evaluate AugReg 384 and CLIP with the 0.9 centre crop of the
 other 224px checkpoints, so every model sees the same image support.
 
+Per-image common-grid scores are saved, and a paired bootstrap over images gives 95%
+intervals for the best (re-selected in every replicate) and final blocks and for the
+differences listed in ``CONTRASTS``. ``--skip-models`` recomputes only the intervals.
+
 Usage: PYTHONPATH=. uv run python scripts/framework_saliency_controls.py [--mit1003-path PATH]
+    [--skip-models]
 """
 
 from __future__ import annotations
@@ -60,6 +65,17 @@ MATCHED_CROP_MODELS = {
     "timm::vit_base_patch16_clip_224.laion2b_ft_in1k",
 }
 MATCHED_CROP_PCT = 0.9
+MATCHED = " (matched 0.9 crop)"
+N_BOOTSTRAPS = 2000
+DINO = "timm::vit_base_patch16_224.dino"
+IN1K = "timm::vit_base_patch16_224.augreg_in1k"
+CONTRASTS = [
+    ("timm::vit_base_patch16_clip_224.laion2b_ft_in1k", DINO),
+    ("timm::vit_base_patch16_384.augreg_in1k", DINO),
+    ("timm::vit_base_patch16_clip_224.laion2b_ft_in1k", "timm::vit_base_patch16_384.augreg_in1k"),
+    ("timm::vit_base_patch16_224.augreg_in21k", IN1K),
+    ("timm::vit_base_patch16_384.augreg_in1k" + MATCHED, IN1K),
+]
 
 
 def parse_args() -> argparse.Namespace:
@@ -71,6 +87,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--case-results", type=Path, default=Path("results-framework-case-study-v2.csv"))
     parser.add_argument("--baseline-results", type=Path, default=Path("results-framework-baselines-seed0-v3.csv"))
     parser.add_argument("--output-dir", type=Path, default=Path("outputs/framework_paper/tables"))
+    parser.add_argument("--skip-models", action="store_true")
     return parser.parse_args()
 
 
@@ -106,7 +123,9 @@ def matched_crop_transform(model) -> torchvision.transforms.Compose:
     return timm.data.create_transform(**config, is_training=False)
 
 
-def evaluate(name: str, model, transform, path: str, shuffle_partners: list[np.ndarray]) -> pd.DataFrame:
+def evaluate(
+    name: str, model, transform, path: str, shuffle_partners: list[np.ndarray]
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     metric = AUC_Judd(BackendEnum.TORCH)
     loader = SaliencyMIT1003TorchDatasetLoader(
         batch_size=8, shuffle=False, num_workers=0, transform=transform, dataset_path=path
@@ -138,7 +157,7 @@ def evaluate(name: str, model, transform, path: str, shuffle_partners: list[np.n
                     native[layer].append(float(metric._calculate_torch(layer_maps[i], None, fix_native[i])))
                     common_maps[layer].append(resized[i].numpy().ravel())
     flat_counts = [count.ravel() for count in fixation_counts]
-    records = []
+    records, per_image = [], []
     for layer in range(len(native)):
         auc_common, sauc_common = [], []
         for i, (saliency, counts) in enumerate(zip(common_maps[layer], flat_counts)):
@@ -159,7 +178,65 @@ def evaluate(name: str, model, transform, path: str, shuffle_partners: list[np.n
                 "n_images": len(flat_counts),
             }
         )
-    return pd.DataFrame(records)
+        per_image.append(
+            pd.DataFrame(
+                {
+                    "model_name": name,
+                    "layer_index": layer,
+                    "image_index": np.arange(len(flat_counts)),
+                    "auc_common": auc_common,
+                    "sauc_common": sauc_common,
+                }
+            )
+        )
+    return pd.DataFrame(records), pd.concat(per_image, ignore_index=True)
+
+
+def bootstrap_intervals(per_image: pd.DataFrame, seed: int = SEED) -> pd.DataFrame:
+    """Paired bootstrap over images for best/final blocks and for ``CONTRASTS``."""
+    rng = np.random.default_rng(seed)
+    scores = {
+        (metric, name): group.pivot(index="image_index", columns="layer_index", values=metric)
+        .sort_index()
+        .to_numpy()
+        for metric in ("auc_common", "sauc_common")
+        for name, group in per_image.groupby("model_name")
+    }
+    n_images = per_image.image_index.nunique()
+    samples = rng.integers(0, n_images, (N_BOOTSTRAPS, n_images))
+
+    def summaries(values: np.ndarray) -> dict[str, np.ndarray]:
+        layer_means = np.stack([np.nanmean(values[idx], axis=0) for idx in samples])
+        observed = np.nanmean(values, axis=0)
+        return {
+            "best": (np.nanmax(observed), np.nanmax(layer_means, axis=1)),
+            "final": (observed[-1], layer_means[:, -1]),
+        }
+
+    boot = {key: summaries(values) for key, values in scores.items()}
+    records = []
+    for (metric, name), rules in boot.items():
+        for rule, (point, replicates) in rules.items():
+            records.append(
+                {"metric": metric, "rule": rule, "model_name": name, "reference_model": "",
+                 "score": point, "ci_lower": np.percentile(replicates, 2.5),
+                 "ci_upper": np.percentile(replicates, 97.5)}
+            )
+    for metric in ("auc_common", "sauc_common"):
+        for name, reference in CONTRASTS:
+            for rule in ("best", "final"):
+                point_a, rep_a = boot[(metric, name)][rule]
+                point_b, rep_b = boot[(metric, reference)][rule]
+                delta = rep_a - rep_b
+                records.append(
+                    {"metric": metric, "rule": rule, "model_name": name,
+                     "reference_model": reference, "score": point_a - point_b,
+                     "ci_lower": np.percentile(delta, 2.5),
+                     "ci_upper": np.percentile(delta, 97.5)}
+                )
+    frame = pd.DataFrame(records)
+    frame["n_bootstraps"] = N_BOOTSTRAPS
+    return frame
 
 
 def stored_scores(paths: list[Path]) -> dict[str, list[float]]:
@@ -175,23 +252,39 @@ def stored_scores(paths: list[Path]) -> dict[str, list[float]]:
 def main() -> int:
     args = parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    per_image_path = args.output_dir / "framework_saliency_controls_per_image.csv.gz"
+    if not args.skip_models:
+        run_models(args, per_image_path)
+    intervals = bootstrap_intervals(pd.read_csv(per_image_path))
+    intervals.to_csv(args.output_dir / "framework_saliency_controls_ci.csv", index=False)
+    print(intervals.round(3).to_string(index=False))
+    return 0
+
+
+def run_models(args: argparse.Namespace, per_image_path: Path) -> None:
     rng = np.random.default_rng(SEED)
     n_images = len(list((Path(args.mit1003_path) / "STIMULI").iterdir()))
     shuffle_partners = [
         rng.choice(np.delete(np.arange(n_images), i), SHUFFLE_OTHERS, replace=False) for i in range(n_images)
     ]
-    frames = []
+    frames, per_image = [], []
     for name in MODELS:
         model = resolve_model(name)
-        frames.append(evaluate(name, model, model.transform, args.mit1003_path, shuffle_partners))
+        variants = [(name, model.transform)]
         if name in MATCHED_CROP_MODELS:
-            frame = evaluate(name, model, matched_crop_transform(model), args.mit1003_path, shuffle_partners)
-            frames.append(frame.assign(model_name=f"{name} (matched 0.9 crop)"))
-        print(frames[-1].round(4).to_string(index=False), flush=True)
+            variants.append((name + MATCHED, matched_crop_transform(model)))
+        for label, transform in variants:
+            frame, images = evaluate(label, model, transform, args.mit1003_path, shuffle_partners)
+            frames.append(frame)
+            per_image.append(images)
+            print(frame.round(4).to_string(index=False), flush=True)
     prior = SaliencyBaselineModelAdapter("center-gaussian", {})
-    frames.append(evaluate("saliency-baseline::center-gaussian", prior, prior.transform,
-                           args.mit1003_path, shuffle_partners).head(1))
+    frame, images = evaluate("saliency-baseline::center-gaussian", prior, prior.transform,
+                             args.mit1003_path, shuffle_partners)
+    frames.append(frame.head(1))
+    per_image.append(images[images.layer_index == 0])
     result = pd.concat(frames, ignore_index=True)
+    pd.concat(per_image, ignore_index=True).to_csv(per_image_path, index=False)
 
     stored = stored_scores([args.case_results, args.baseline_results])
     result["auc_stored"] = [
@@ -201,7 +294,6 @@ def main() -> int:
     checked = result.dropna(subset=["auc_stored"])
     print(f"max |native - stored| AUC over {len(checked)} model-layers: "
           f"{(checked.auc_native - checked.auc_stored).abs().max():.2e}")
-    return 0
 
 
 if __name__ == "__main__":

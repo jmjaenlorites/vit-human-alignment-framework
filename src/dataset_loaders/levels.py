@@ -13,8 +13,8 @@ class BaseLevelsDatasetLoader(BaseDatasetLoader):
 
 
 class LevelsDatasetLoader(BaseLevelsDatasetLoader):
-    IMAGENET_PATH = "/media/disk/vista/BBDD_video_image/imagenet_complete/ILSVRC/Data/CLS-LOC/train/"
-    LEVELS_PATH = "/media/disk/vista/BBDD_video_image/Image_Quality/Levels/"
+    IMAGENET_PATH = "data/imagenet/train/"
+    LEVELS_PATH = "data/Levels/"
 
     def __init__(
         self,
