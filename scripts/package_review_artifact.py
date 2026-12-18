@@ -40,6 +40,7 @@ INCLUDE_PATHS = [
     "scripts/framework_paper_outputs.py",
     "scripts/framework_paper_appendix_tables.py",
     "scripts/framework_layer_selection_checks.py",
+    "scripts/framework_saliency_controls.py",
     "scripts/package_review_artifact.py",
     "results-model-battery.csv",
     "results-saliency-baselines.csv",

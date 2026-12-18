@@ -1,0 +1,25 @@
+rule,tests,model_name,mean_rank_median,mean_rank_ci_lower,mean_rank_ci_upper,leader_fraction,n_bootstraps
+best,all tests,timm::vit_base_patch16_224.augreg_in1k,3.8333333333333335,3.6666666666666665,4.166666666666667,0.0,500
+best,all tests,timm::vit_base_patch16_224.augreg_in21k,2.0,2.0,2.1666666666666665,0.05,500
+best,all tests,timm::vit_base_patch16_224.dino,1.8333333333333333,1.8333333333333333,2.0,0.95,500
+best,all tests,timm::vit_base_patch16_224.mae,5.666666666666667,5.333333333333333,5.666666666666667,0.0,500
+best,all tests,timm::vit_base_patch16_384.augreg_in1k,3.5,3.3333333333333335,3.6666666666666665,0.0,500
+best,all tests,timm::vit_base_patch16_clip_224.laion2b_ft_in1k,4.166666666666667,4.166666666666667,4.166666666666667,0.0,500
+best,without LEVELS,timm::vit_base_patch16_224.augreg_in1k,4.0,3.6666666666666665,4.0,0.0,500
+best,without LEVELS,timm::vit_base_patch16_224.augreg_in21k,2.6666666666666665,2.6666666666666665,3.0,0.0,500
+best,without LEVELS,timm::vit_base_patch16_224.dino,1.3333333333333333,1.3333333333333333,1.6666666666666667,1.0,500
+best,without LEVELS,timm::vit_base_patch16_224.mae,5.333333333333333,5.0,5.333333333333333,0.0,500
+best,without LEVELS,timm::vit_base_patch16_384.augreg_in1k,3.6666666666666665,3.3333333333333335,3.6666666666666665,0.0,500
+best,without LEVELS,timm::vit_base_patch16_clip_224.laion2b_ft_in1k,4.0,4.0,4.0,0.0,500
+final,all tests,timm::vit_base_patch16_224.augreg_in1k,3.3333333333333335,3.0,3.5,0.0,500
+final,all tests,timm::vit_base_patch16_224.augreg_in21k,2.3333333333333335,2.3333333333333335,2.5,1.0,500
+final,all tests,timm::vit_base_patch16_224.dino,3.0,2.6666666666666665,3.3333333333333335,0.0,500
+final,all tests,timm::vit_base_patch16_224.mae,4.5,4.166666666666667,4.833333333333333,0.0,500
+final,all tests,timm::vit_base_patch16_384.augreg_in1k,3.0,2.6666666666666665,3.1666666666666665,0.0,500
+final,all tests,timm::vit_base_patch16_clip_224.laion2b_ft_in1k,4.833333333333333,4.666666666666667,5.0,0.0,500
+final,without LEVELS,timm::vit_base_patch16_224.augreg_in1k,3.3333333333333335,3.3333333333333335,3.3333333333333335,0.0,500
+final,without LEVELS,timm::vit_base_patch16_224.augreg_in21k,3.6666666666666665,3.6666666666666665,4.0,0.0,500
+final,without LEVELS,timm::vit_base_patch16_224.dino,2.0,2.0,2.3333333333333335,1.0,500
+final,without LEVELS,timm::vit_base_patch16_224.mae,4.0,3.6666666666666665,4.0,0.0,500
+final,without LEVELS,timm::vit_base_patch16_384.augreg_in1k,3.3333333333333335,3.0,3.6666666666666665,0.0,500
+final,without LEVELS,timm::vit_base_patch16_clip_224.laion2b_ft_in1k,4.666666666666667,4.333333333333333,4.666666666666667,0.0,500

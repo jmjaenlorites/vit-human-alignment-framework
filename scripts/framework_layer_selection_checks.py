@@ -6,9 +6,14 @@
    the 120 distortions of each reference image together).
 2. TID2013 final-layer scores and contrasts with a bootstrap that resamples the 25
    reference images instead of individual distorted-reference pairs.
+3. Bootstrap uncertainty of the mean ranks of Table 5 (best block re-selected in each
+   replicate, final block), with and without the three LEVELS splits.
+4. Optional: NIGHTS accuracy on the official test split, given the dataset metadata
+   (``data.csv`` with a ``split`` column, in the same row order as the evaluation).
 
 Usage: uv run python scripts/framework_layer_selection_checks.py \\
     [--unit-dir unit-results-framework-case-study-v2] [--output-dir outputs/framework_paper/tables]
+    [--nights-metadata /path/to/nights/data.csv]
 """
 
 from __future__ import annotations
@@ -25,6 +30,7 @@ from scipy.stats import rankdata
 DEFAULT_SEED = 20260611
 N_SPLITS = 200
 N_BOOTSTRAPS = 2000
+N_RANK_BOOTSTRAPS = 500
 # TID2013 lists the 120 distorted versions (24 types x 5 levels) of each reference in turn.
 TID_PAIRS_PER_REFERENCE = 120
 TID_EXPERIMENT = "tid-spearman-mos"
@@ -37,6 +43,7 @@ TESTS = [
     "levels-within-class",
 ]
 REFERENCE_MODEL = "timm::vit_base_patch16_224.augreg_in1k"
+LEVELS_TESTS = {"levels-between-class", "levels-class-border", "levels-within-class"}
 
 
 def parse_args() -> argparse.Namespace:
@@ -44,6 +51,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--unit-dir", type=Path, default=Path("unit-results-framework-case-study-v2"))
     parser.add_argument("--output-dir", type=Path, default=Path("outputs/framework_paper/tables"))
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
+    parser.add_argument("--nights-metadata", type=Path)
     return parser.parse_args()
 
 
@@ -141,6 +149,75 @@ def tid_reference_bootstrap(unit_dir: Path, rng: np.random.Generator) -> pd.Data
     return pd.DataFrame(records)
 
 
+def mean_rank_bootstrap(unit_dir: Path, rng: np.random.Generator) -> pd.DataFrame:
+    runs = {
+        test: [load_run(path) for path in sorted(unit_dir.glob(f"*__{test}__*.csv"))]
+        for test in TESTS
+    }
+    models = [model for model, _, _ in runs[TESTS[0]]]
+    best = np.empty((N_RANK_BOOTSTRAPS, len(TESTS), len(models)))
+    final = np.empty_like(best)
+    for b in range(N_RANK_BOOTSTRAPS):
+        for t_idx, test in enumerate(TESTS):
+            n_units = runs[test][0][1].shape[0]
+            if test == TID_EXPERIMENT:
+                references = np.arange(n_units) // TID_PAIRS_PER_REFERENCE
+                drawn = rng.integers(0, references.max() + 1, references.max() + 1)
+                idx = np.concatenate([np.where(references == ref)[0] for ref in drawn])
+            else:
+                idx = rng.integers(0, n_units, n_units)
+            for m_idx, (_model, values, human) in enumerate(runs[test]):
+                scores = layer_scores(test, values, human, idx)
+                best[b, t_idx, m_idx] = np.nanmax(scores)
+                final[b, t_idx, m_idx] = scores[-1]
+    records = []
+    for rule, scores in [("best", best), ("final", final)]:
+        for subset, keep in [("all tests", np.ones(len(TESTS), bool)),
+                             ("without LEVELS", np.array([t not in LEVELS_TESTS for t in TESTS]))]:
+            ranks = np.apply_along_axis(lambda s: rankdata(-s), 2, scores[:, keep, :]).mean(axis=1)
+            leaders = ranks.argmin(axis=1)
+            for m_idx, model in enumerate(models):
+                records.append(
+                    {
+                        "rule": rule,
+                        "tests": subset,
+                        "model_name": model,
+                        "mean_rank_median": float(np.median(ranks[:, m_idx])),
+                        "mean_rank_ci_lower": float(np.percentile(ranks[:, m_idx], 2.5)),
+                        "mean_rank_ci_upper": float(np.percentile(ranks[:, m_idx], 97.5)),
+                        "leader_fraction": float(np.mean(leaders == m_idx)),
+                        "n_bootstraps": N_RANK_BOOTSTRAPS,
+                    }
+                )
+    return pd.DataFrame(records)
+
+
+def nights_test_split(unit_dir: Path, metadata_path: Path) -> pd.DataFrame:
+    metadata = pd.read_csv(metadata_path)
+    human = np.where(metadata.left_vote.to_numpy() == 1, "left", "right")
+    records = []
+    for path in sorted(unit_dir.glob("*__nights-preference-accuracy__*.csv")):
+        frame = pd.read_csv(path)
+        first = frame[frame.layer_index == frame.layer_index.min()].sort_values("unit_index")
+        if not np.array_equal(first.human_value.to_numpy(dtype=str), human):
+            raise ValueError(f"{path.name}: NIGHTS metadata order does not match the sidecar")
+        correct = frame.pivot(index="unit_index", columns="layer_index", values="is_correct").sort_index()
+        test = metadata.split.to_numpy() == "test"
+        for subset, mask in [("all", np.ones(len(test), bool)), ("test", test)]:
+            accuracy = correct.to_numpy(dtype=float)[mask].mean(axis=0)
+            records.append(
+                {
+                    "model_name": str(frame.model_name.iloc[0]),
+                    "subset": subset,
+                    "n_triplets": int(mask.sum()),
+                    "best_accuracy": float(accuracy.max()),
+                    "best_layer": int(accuracy.argmax()),
+                    "final_accuracy": float(accuracy[-1]),
+                }
+            )
+    return pd.DataFrame(records)
+
+
 def main() -> int:
     args = parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
@@ -149,6 +226,13 @@ def main() -> int:
     heldout.to_csv(args.output_dir / "framework_layer_selection_heldout.csv", index=False)
     tid = tid_reference_bootstrap(args.unit_dir, rng)
     tid.to_csv(args.output_dir / "framework_tid_reference_bootstrap.csv", index=False)
+    ranks = mean_rank_bootstrap(args.unit_dir, rng)
+    ranks.to_csv(args.output_dir / "framework_mean_rank_bootstrap.csv", index=False)
+    print(ranks.round(3).to_string(index=False))
+    if args.nights_metadata is not None:
+        nights = nights_test_split(args.unit_dir, args.nights_metadata)
+        nights.to_csv(args.output_dir / "framework_nights_test_split.csv", index=False)
+        print(nights.round(3).to_string(index=False))
     print(heldout.round(3).to_string(index=False))
     print(tid.round(3).to_string(index=False))
     return 0
