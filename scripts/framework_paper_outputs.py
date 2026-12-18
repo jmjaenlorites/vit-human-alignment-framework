@@ -1058,13 +1058,15 @@ def write_framework_run_summary(
 
 
 def write_artifact_verification_table(*, output_path: Path) -> None:
-    package_summary = _review_package_summary()
     rows = [
         {
             "artifact_item": "Anonymized review package",
             "location": "Online Resource 1",
-            "verification": package_summary
-            or "Packaged with MANIFEST.md; SHA256 generated at packaging time",
+            # A file inside the archive cannot record the archive's own checksum.
+            "verification": (
+                "Packaged with MANIFEST.md; SHA256, file count and size are reported "
+                "in the Data availability statement"
+            ),
         },
         {
             "artifact_item": "Smoke command",
@@ -1093,20 +1095,6 @@ def write_artifact_verification_table(*, output_path: Path) -> None:
         },
     ]
     pd.DataFrame(rows).to_csv(output_path, index=False)
-
-
-def _review_package_summary() -> str:
-    path = Path("outputs/review_artifact/review_artifact_package.csv")
-    if not path.exists():
-        return ""
-    frame = pd.read_csv(path)
-    if frame.empty:
-        return ""
-    row = frame.iloc[0]
-    return (
-        f"{row['archive']}; SHA256={row['sha256']}; "
-        f"{int(row['file_count'])} files; {int(row['size_bytes'])} bytes"
-    )
 
 
 def build_contrast_delta_table(

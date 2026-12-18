@@ -105,7 +105,7 @@ class PreferenceAccuracy(BaseNightsMetric):
                         f"Backend {self._backend} not implemented"
                     )
 
-                # Lógica de decisión (basada en notebook de Pablo):
+                # Lógica de decisión:
                 # Si sim_left < sim_right (right es más similar), entonces right_vote debe ser 1
                 # Si sim_left > sim_right (left es más similar), entonces left_vote debe ser 1
 

@@ -100,7 +100,7 @@ class TripletAccuracy(BaseLevelsMetric):
                 # Obtener el nombre de archivo seleccionado
                 selected_filename = selected_batch[i]
 
-                # Lógica de decisión (basada en notebook de Pablo):
+                # Lógica de decisión:
                 # Si img1-img3 es más similar, entonces img2 es el outlier (debería ser seleccionado)
                 # Si img2-img3 es más similar, entonces img1 es el outlier (debería ser seleccionado)
                 # Si img1-img2 es más similar, entonces img3 es el outlier (debería ser seleccionado)

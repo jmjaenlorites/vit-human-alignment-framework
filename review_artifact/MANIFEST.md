@@ -14,6 +14,7 @@ src/
 tests/README.md
 tests/conftest.py
 tests/unit/
+tests/integration/
 review_artifact/
 data/experiments.example.json
 data/experiments.timm.model-battery.json

@@ -6,13 +6,16 @@ script computes on MIT1003:
 
 - ``auc_native``: AUC-Judd on the model's own patch grid with the current metric code,
   to check the stored case-study results;
-- ``auc_common``: AUC on a common 32x32 grid, with fixation maps and saliency maps
-  resampled to the same grid for every model;
-- ``sauc_common``: shuffled AUC on the same grid, whose negatives are the fixated cells
-  of ten other images, so a pure centre bias scores about 0.5.
+- ``auc_common``: AUC on a common 32x32 grid, where saliency maps are resampled to the
+  grid and a cell is positive if it holds fixation mass;
+- ``sauc_common``: shuffled AUC on the same grid, with positives weighted by their
+  fixation counts and negatives given by the fixation counts of ten other images, so
+  that a pure centre bias scores about 0.5;
+- ``positive_fraction_native`` / ``positive_fraction_common``: share of grid cells that
+  count as fixated on the model's own grid (as scored by the metric) and on the common grid.
 
-A ``matched-crop`` variant evaluates AugReg 384 with the 0.9 centre crop of the 224px
-checkpoints, so both resolutions see the same image support.
+``matched-crop`` variants evaluate AugReg 384 and CLIP with the 0.9 centre crop of the
+other 224px checkpoints, so every model sees the same image support.
 
 Usage: PYTHONPATH=. uv run python scripts/framework_saliency_controls.py [--mit1003-path PATH]
 """
@@ -40,6 +43,8 @@ from src.utils.common_enums import BackendEnum
 
 COMMON_GRID = 32
 SHUFFLE_OTHERS = 10
+# A cell counts as fixated when it holds more than a negligible share of a fixation.
+POSITIVE_MASS = 0.05
 SEED = 20260611
 MODELS = [
     "timm::vit_base_patch16_224.augreg_in1k",
@@ -50,7 +55,10 @@ MODELS = [
     "timm::vit_base_patch16_384.augreg_in1k",
     "timm-random::vit_base_patch16_224",
 ]
-MATCHED_CROP_MODEL = "timm::vit_base_patch16_384.augreg_in1k"
+MATCHED_CROP_MODELS = {
+    "timm::vit_base_patch16_384.augreg_in1k",
+    "timm::vit_base_patch16_clip_224.laion2b_ft_in1k",
+}
 MATCHED_CROP_PCT = 0.9
 
 
@@ -74,6 +82,24 @@ def rank_auc(positive_scores: np.ndarray, negative_scores: np.ndarray) -> float:
     return float((ranks[:n_pos].sum() - n_pos * (n_pos + 1) / 2) / (n_pos * n_neg))
 
 
+def weighted_auc(
+    positive_scores: np.ndarray,
+    positive_weights: np.ndarray,
+    negative_scores: np.ndarray,
+    negative_weights: np.ndarray,
+) -> float:
+    """AUC with weighted positives and negatives; tied scores count one half."""
+    if positive_weights.sum() <= 0 or negative_weights.sum() <= 0:
+        return float("nan")
+    order = np.argsort(negative_scores)
+    sorted_scores = negative_scores[order]
+    cumulative = np.concatenate([[0.0], np.cumsum(negative_weights[order])])
+    below = cumulative[np.searchsorted(sorted_scores, positive_scores, side="left")]
+    up_to = cumulative[np.searchsorted(sorted_scores, positive_scores, side="right")]
+    wins = below + 0.5 * (up_to - below)
+    return float((positive_weights * wins).sum() / (positive_weights.sum() * cumulative[-1]))
+
+
 def matched_crop_transform(model) -> torchvision.transforms.Compose:
     config = timm.data.resolve_data_config({}, model=model.model)
     config["crop_pct"] = MATCHED_CROP_PCT
@@ -87,7 +113,8 @@ def evaluate(name: str, model, transform, path: str, shuffle_partners: list[np.n
     )
     native: list[list[float]] = []
     common_maps: list[list[np.ndarray]] = []
-    common_fix: list[np.ndarray] = []
+    fixation_counts: list[np.ndarray] = []
+    native_positive_fraction: list[float] = []
     with torch.no_grad():
         for stimulus, _saliency, fixation in loader.get_iterator():
             maps = model.forward(stimulus, return_features=False, return_saliency=True)["saliency"]
@@ -95,8 +122,12 @@ def evaluate(name: str, model, transform, path: str, shuffle_partners: list[np.n
                 native = [[] for _ in maps]
                 common_maps = [[] for _ in maps]
             fix_native = torchvision.transforms.Resize(maps[0].shape[-2:])(fixation)
-            fix_common = torchvision.transforms.Resize((COMMON_GRID, COMMON_GRID))(fixation)
-            common_fix.extend((fix_common[:, 0] > 0).numpy())
+            native_positive_fraction.extend((fix_native[:, 0] > 0).float().mean(dim=(1, 2)).tolist())
+            # Fixation mass per cell: resizing blurs single-pixel fixations but keeps
+            # their total intensity, so the pooled sum is proportional to fixation counts.
+            cell_pixels = fixation.shape[-2] * fixation.shape[-1] / COMMON_GRID**2
+            mass = F.adaptive_avg_pool2d(fixation[:, :1].float(), (COMMON_GRID, COMMON_GRID))
+            fixation_counts.extend((mass[:, 0] * cell_pixels).numpy())
             for layer, layer_maps in enumerate(maps):
                 layer_maps = layer_maps.float().cpu()
                 resized = F.interpolate(
@@ -105,18 +136,17 @@ def evaluate(name: str, model, transform, path: str, shuffle_partners: list[np.n
                 ).squeeze(1)
                 for i in range(layer_maps.shape[0]):
                     native[layer].append(float(metric._calculate_torch(layer_maps[i], None, fix_native[i])))
-                    common_maps[layer].append(resized[i].numpy())
+                    common_maps[layer].append(resized[i].numpy().ravel())
+    flat_counts = [count.ravel() for count in fixation_counts]
     records = []
     for layer in range(len(native)):
         auc_common, sauc_common = [], []
-        for i, (saliency, positives) in enumerate(zip(common_maps[layer], common_fix)):
+        for i, (saliency, counts) in enumerate(zip(common_maps[layer], flat_counts)):
+            positives = counts > POSITIVE_MASS
             auc_common.append(rank_auc(saliency[positives], saliency[~positives]))
-            others = np.zeros_like(positives)
-            for j in shuffle_partners[i]:
-                others |= common_fix[j]
-            # Standard shuffled AUC: negatives are other images' fixated cells, even if
-            # the same cell is also fixated here (shared cells then count as ties).
-            sauc_common.append(rank_auc(saliency[positives], saliency[others]))
+            # Shuffled AUC: negatives are the fixations of other images, counted per cell.
+            other_counts = np.sum([flat_counts[j] for j in shuffle_partners[i]], axis=0)
+            sauc_common.append(weighted_auc(saliency, counts, saliency, other_counts))
         records.append(
             {
                 "model_name": name,
@@ -124,7 +154,9 @@ def evaluate(name: str, model, transform, path: str, shuffle_partners: list[np.n
                 "auc_native": float(np.nanmean(native[layer])),
                 "auc_common": float(np.nanmean(auc_common)),
                 "sauc_common": float(np.nanmean(sauc_common)),
-                "n_images": len(common_fix),
+                "positive_fraction_native": float(np.mean(native_positive_fraction)),
+                "positive_fraction_common": float(np.mean([np.mean(c > POSITIVE_MASS) for c in flat_counts])),
+                "n_images": len(flat_counts),
             }
         )
     return pd.DataFrame(records)
@@ -152,7 +184,7 @@ def main() -> int:
     for name in MODELS:
         model = resolve_model(name)
         frames.append(evaluate(name, model, model.transform, args.mit1003_path, shuffle_partners))
-        if name == MATCHED_CROP_MODEL:
+        if name in MATCHED_CROP_MODELS:
             frame = evaluate(name, model, matched_crop_transform(model), args.mit1003_path, shuffle_partners)
             frames.append(frame.assign(model_name=f"{name} (matched 0.9 crop)"))
         print(frames[-1].round(4).to_string(index=False), flush=True)
